@@ -1,0 +1,24 @@
+name: Compiler le plugin
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compiler
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          # Le projet vise v145 (VS 2026) ; cette machine fournit v143 (VS 2022), compatible.
+          & $msbuild ExpeditionPlanner.sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ExpeditionPlanner
+          path: x64/Release/Plugins/ExpeditionPlanner/ExpeditionPlanner.dll
+          if-no-files-found: error
