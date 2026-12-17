@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -729,6 +730,18 @@ public:
             m_previousDetonators.begin(), m_previousDetonators.end(), [](const auto& a, const auto& b) {
                 return a.entityId == b.entityId && a.gridX == b.gridX && a.gridY == b.gridY;
             });
+        // A long chain walks away from its detonator, which can then leave the
+        // entity list. Losing it here would wipe the placed charge count.
+        const bool placing = !m_placedBombs.empty();
+        if (placing && std::none_of(detonators.begin(), detonators.end(), [&](const auto& det) {
+                return det.entityId == m_lastActiveDetId;
+            })) {
+            detonators.push_back(m_activeDet);
+            detonators.back().sleeping = true;
+            std::sort(detonators.begin(), detonators.end(), [](const auto& a, const auto& b) {
+                return a.entityId < b.entityId;
+            });
+        }
         auto nearest = [&](float x, float y) -> const PlacedBomb* {
             const PlacedBomb* result = nullptr;
             float best = 1e9f;
@@ -739,6 +752,13 @@ public:
             return result;
         };
         const auto* active = nearest(snap.Player.GridPositionX, snap.Player.GridPositionY);
+        // Mid-chain, only walking right up to another detonator switches to it.
+        if (placing && active && active->entityId != m_lastActiveDetId &&
+            Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, active->gridX, active->gridY) > kSwitchRadius) {
+            for (const auto& det : detonators) {
+                if (det.entityId == m_lastActiveDetId) active = &det;
+            }
+        }
         const uint32_t activeDetId = active ? active->entityId : 0;
         const bool switched = activeDetId != m_lastActiveDetId;
         if (switched) m_placedBombs.clear();
@@ -748,6 +768,7 @@ public:
             m_detX = active->gridX;
             m_detY = active->gridY;
             m_detZ = active->terrainZ;
+            m_activeDet = *active;
         }
 
         // A spawned expedition monster or opened expedition chest confirms detonation.
@@ -765,19 +786,24 @@ public:
             }
         }
         for (const auto& [id, pb] : frameBombs) {
-            if (active && (detonators.size() == 1 || nearest(pb.gridX, pb.gridY) == active))
+            if (active && (detonators.size() == 1 || m_placedBombs.contains(id) ||
+                           nearest(pb.gridX, pb.gridY) == active))
                 m_placedBombs[id] = pb;
         }
 
-        // Prune undone bombs: if a previously seen bomb is within 220 grid units of the player
-        // (inside the awake bubble) and is no longer in frameBombs, it was undone or removed.
+        // Prune undone bombs. Far charges drop out of the entity list too, so a
+        // missing one only counts as undone when it is close to the player and
+        // the charge placed before it is still there (or was undone as well).
         if (snap.Player.IsValid) {
+            bool previousMissing = false;
             for (auto it = m_placedBombs.begin(); it != m_placedBombs.end(); ) {
-                if (frameBombs.find(it->first) == frameBombs.end() &&
+                const bool missing = !frameBombs.contains(it->first);
+                if (missing && !previousMissing &&
                     Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY,
-                           it->second.gridX, it->second.gridY) <= 220.0f) {
+                           it->second.gridX, it->second.gridY) <= kUndoRadius) {
                     it = m_placedBombs.erase(it);
                 } else {
+                    previousMissing = missing;
                     ++it;
                 }
             }
@@ -835,10 +861,16 @@ public:
             });
         const auto ninjaRevision = ninja.Revision();
         const auto hostRevision = ctx->Prices.GetRevision();
-        if (entityChanged || switched || forceRecompute || m_dirty || bombsChanged || stationsChanged ||
-            canPlan != m_lastPlan.canPlan || finished != m_finished || diagnostics != m_diagnostics ||
-            ninjaRevision != m_ninjaRevision || hostRevision != m_hostRevision ||
-            walkGrid.data != m_gridData || m_bossFound != m_lastPlan.hasBoss) {
+        // Once charges are down, new prices or newly seen targets must not
+        // reshuffle a chain the player is following. Only an explicit refresh,
+        // a lifecycle change or a charge placed off the guide replans.
+        const bool mustReplan = switched || forceRecompute || m_dirty || canPlan != m_lastPlan.canPlan ||
+                                finished != m_finished || walkGrid.data != m_gridData;
+        if (!mustReplan && canPlan && FollowGuide(liveBombs, walkGrid)) {
+            if (bombsChanged) ++m_planVersion;
+        } else if (mustReplan || entityChanged || bombsChanged || stationsChanged ||
+                   diagnostics != m_diagnostics || ninjaRevision != m_ninjaRevision ||
+                   hostRevision != m_hostRevision || m_bossFound != m_lastPlan.hasBoss) {
             m_previousDetonators = std::move(detonators);
             m_finished = finished;
             m_diagnostics = diagnostics;
@@ -871,6 +903,8 @@ public:
                 result.indicator = m_indicator;
                 result.indicatorFail = m_indicatorFail;
                 m_lastPlan = std::move(result);
+                m_guide = m_lastPlan.route;
+                m_guideBase = m_lastPlan.placedBombs;
                 ++m_planVersion;
             }
         }
@@ -896,6 +930,12 @@ public:
     ~ExpeditionAnalyzer() { Shutdown(); }
 
 private:
+    // Grid units. A missing charge farther than this may just be unloaded.
+    static constexpr float kUndoRadius = 150.0f;
+    static constexpr float kSwitchRadius = 60.0f;
+    // How far off the guide a charge may land, as a share of the blast radius.
+    static constexpr float kFollowTolerance = 0.5f;
+
     struct CachedCoord {
         float x = 0.0f, y = 0.0f, z = 0.0f;
     };
@@ -913,7 +953,10 @@ private:
     std::unordered_map<uint32_t, CachedCoord> m_cachedCoords;
     std::unordered_map<uint32_t, DiagEntity>  m_diagEntities;
     std::unordered_map<uint32_t, std::string> m_animatedCache;
-    std::unordered_map<uint32_t, PlacedBomb>  m_placedBombs;
+    std::map<uint32_t, PlacedBomb>            m_placedBombs;  // id order = placement order
+    PlacedBomb                                m_activeDet{};
+    std::vector<RouteNode>                    m_guide;        // last computed route
+    std::vector<PlacedBomb>                   m_guideBase;    // charges it started from
     bool                                      m_hasIndicator  = false;
     PlacedBomb                                m_indicator{};
     bool                                      m_indicatorFail = false;
@@ -938,6 +981,47 @@ private:
     void CancelRoute() {
         m_cancel.request_stop();
         m_nextSearch.reset();
+        m_guide.clear();
+        m_guideBase.clear();
+    }
+
+    // True when the placed (or undone) charges still match the last computed
+    // route. The plan then just advances along it instead of being rebuilt.
+    bool FollowGuide(const std::vector<PlacedBomb>& bombs, const WalkGridView& walkGrid) {
+        if (m_guide.empty() || (bombs.empty() && m_lastPlan.placedBombs.empty())) return false;
+        const size_t base = m_guideBase.size();
+        if (bombs.size() < base || bombs.size() > base + m_guide.size()) return false;
+        const float maxStep = m_lastPlan.effective.maxStep;
+        const float tolerance = m_lastPlan.effective.blastR * kFollowTolerance;
+        for (size_t i = 0; i < bombs.size(); ++i) {
+            const bool old = i < base;
+            const float x = old ? m_guideBase[i].gridX : m_guide[i - base].gridX;
+            const float y = old ? m_guideBase[i].gridY : m_guide[i - base].gridY;
+            if (Dist2D(bombs[i].gridX, bombs[i].gridY, x, y) > (old ? 6.0f : tolerance)) return false;
+        }
+
+        const size_t done = bombs.size() - base;
+        if (!bombs.empty() && done < m_guide.size()) {
+            const auto& last = bombs.back();
+            auto& next = m_guide[done];
+            float x = next.gridX, y = next.gridY;
+            float dist = Dist2D(last.gridX, last.gridY, x, y);
+            // A charge dropped slightly short can leave the next step just out
+            // of range: pull that step in rather than replanning everything.
+            if (dist > maxStep) {
+                const float scale = maxStep * 0.995f / dist;
+                if (dist * (1.0f - scale) > tolerance) return false;
+                x = last.gridX + (x - last.gridX) * scale;
+                y = last.gridY + (y - last.gridY) * scale;
+                dist *= scale;
+            }
+            if (!walkGrid.HasClearPath(last.gridX, last.gridY, x, y)) return false;
+            next.gridX = x;
+            next.gridY = y;
+            next.stepDist = dist;
+        }
+        m_lastPlan.route.assign(m_guide.begin() + static_cast<ptrdiff_t>(done), m_guide.end());
+        return true;
     }
 
     static float WeightForKind(TargetKind k, const PlannerSettings& s) {
