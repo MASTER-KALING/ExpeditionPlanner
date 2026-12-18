@@ -1824,6 +1824,108 @@ private:
         }
         if (rawSteps.empty()) return;
 
+        // Phase 2b: spend leftover charges on detours inside the chain. Phase 2
+        // only extends from the last step, so loot beside the earlier steps was
+        // never reached when the chain needed fewer charges than allowed.
+        if (!onlyStations && static_cast<int>(rawSteps.size()) < remainingCharges) {
+            constexpr int kMaxInsert = 3;  // charges added by one detour
+            constexpr int kBranch = 6;     // best spots tried per level
+            struct Spot { float x = 0.0f, y = 0.0f, z = 0.0f, gain = 0.0f; };
+            struct Detour {
+                float gain = 0.0f;
+                size_t at = 0;
+                std::vector<Spot> path;
+            };
+
+            while (static_cast<int>(rawSteps.size()) < remainingCharges && !stop.stop_requested()) {
+                auto cov = placedCoverage;
+                for (const auto& st : rawSteps) {
+                    for (size_t k = 0; k < nObj; ++k) {
+                        if (!cov[k] && Dist2D(st.x, st.y, objs[k].x, objs[k].y) <= blastR) cov[k] = true;
+                    }
+                }
+                auto gainAt = [&](float x, float y) {
+                    float g = 0.0f;
+                    for (size_t k = 0; k < nObj; ++k) {
+                        if (!cov[k] && Dist2D(x, y, objs[k].x, objs[k].y) <= blastR) g += objs[k].weight;
+                    }
+                    return g;
+                };
+                const int maxInsert = (std::min)(kMaxInsert, remainingCharges - static_cast<int>(rawSteps.size()));
+                Detour best;
+
+                for (size_t at = 0; at < rawSteps.size(); ++at) {
+                    // New steps go between the previous step and rawSteps[at],
+                    // which must stay within one step of the last inserted one.
+                    const float nx = rawSteps[at].x, ny = rawSteps[at].y;
+                    std::vector<Spot> path;
+                    auto dfs = [&](auto& self, float x, float y, float gain) -> void {
+                        if (stop.stop_requested()) return;
+                        const int depth = static_cast<int>(path.size());
+                        const float nextReach = maxStep * static_cast<float>(maxInsert - depth);
+                        std::vector<Spot> options;
+                        auto consider = [&](float cx, float cy, float cz) {
+                            const float d = Dist2D(x, y, cx, cy);
+                            if (d < 4.0f || d > maxStep || Dist2D(cx, cy, nx, ny) > nextReach) return;
+                            const float g = gainAt(cx, cy);
+                            if (g > 0.0f) options.push_back({ cx, cy, cz, g });
+                        };
+                        for (const auto& c : candidates) consider(c.x, c.y, c.z);
+                        // Candidates sit on the loot itself, which is often just out of
+                        // reach of both neighbours: also try the spot nearest to the
+                        // middle of the gap that still covers each remaining object.
+                        const float mx = 0.5f * (x + nx), my = 0.5f * (y + ny);
+                        for (size_t k = 0; k < nObj; ++k) {
+                            if (cov[k]) continue;
+                            const float dm = Dist2D(objs[k].x, objs[k].y, mx, my);
+                            if (dm > maxStep + blastR) continue;
+                            const float pull = dm > blastR * 0.95f ? blastR * 0.95f / dm : 1.0f;
+                            float cx = objs[k].x + (mx - objs[k].x) * (1.0f - pull);
+                            float cy = objs[k].y + (my - objs[k].y) * (1.0f - pull);
+                            if (!walkGrid.SnapWalkable(cx, cy, 8) || !clearOfPillars(cx, cy)) continue;
+                            consider(cx, cy, objs[k].z);
+                        }
+                        std::sort(options.begin(), options.end(),
+                                  [](const auto& a, const auto& b) { return a.gain > b.gain; });
+
+                        int tried = 0;
+                        for (const auto& c : options) {
+                            if (tried >= kBranch) break;
+                            if (!walkGrid.HasClearPath(x, y, c.x, c.y)) continue;
+                            ++tried;
+
+                            path.push_back(c);
+                            std::vector<size_t> fresh;
+                            for (size_t k = 0; k < nObj; ++k) {
+                                if (!cov[k] && Dist2D(c.x, c.y, objs[k].x, objs[k].y) <= blastR) {
+                                    cov[k] = true;
+                                    fresh.push_back(k);
+                                }
+                            }
+                            const float total = gain + c.gain;
+                            const float dn = Dist2D(c.x, c.y, nx, ny);
+                            if (dn >= 4.0f && dn <= maxStep && walkGrid.HasClearPath(c.x, c.y, nx, ny) &&
+                                (total > best.gain + 0.01f ||
+                                 (std::fabs(total - best.gain) <= 0.01f && path.size() < best.path.size()))) {
+                                best = { total, at, path };
+                            }
+                            if (depth + 1 < maxInsert) self(self, c.x, c.y, total);
+                            for (size_t k : fresh) cov[k] = false;
+                            path.pop_back();
+                        }
+                    };
+                    const float sx = at == 0 ? chainStartX : rawSteps[at - 1].x;
+                    const float sy = at == 0 ? chainStartY : rawSteps[at - 1].y;
+                    dfs(dfs, sx, sy, 0.0f);
+                }
+
+                if (best.path.empty()) break;
+                std::vector<RawStep> added;
+                for (const auto& sp : best.path) added.push_back({ sp.x, sp.y, sp.z, "Loot" });
+                rawSteps.insert(rawSteps.begin() + static_cast<ptrdiff_t>(best.at), added.begin(), added.end());
+            }
+        }
+
         // Phase 3: Forward-shift optimization!
         // Instead of placing a circle dead-center on a target, shift each circle as far toward
         // the next step as possible while still keeping all its assigned targets inside blastR
