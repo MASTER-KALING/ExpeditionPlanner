@@ -181,6 +181,7 @@ struct PlanResult {
     bool        hasDetonator  = false;
     bool        canPlan       = false;
     bool        stacking      = false;
+    std::vector<std::pair<float, float>> avoid;  // spots the planner must not propose
     float       startX        = 0.0f;
     float       startY        = 0.0f;
     float       startZ        = 0.0f;
@@ -453,18 +454,21 @@ struct WalkGridView {
     }
 
     // Line-of-sight check across the walkable grid: allows fuse wire to cross small props/tables,
-    // rejects only wide solid walls/cliffs (>= ~16 grid units thick).
+    // rejects wide solid walls/cliffs (>= ~16 grid units thick) and long squeezes, where the
+    // line has a wall within kSqueeze on both sides (a passage under ~5 units wide).
+    static constexpr float kSqueeze = 2.5f;
     bool HasClearPath(float x1, float y1, float x2, float y2) const {
         if (!Valid()) return true;
         const float dist = std::hypot(x2 - x1, y2 - y1);
         if (dist < 2.0f) return true;
         const int steps = static_cast<int>(std::ceil(dist / 2.0f));
+        const float nx = -(y2 - y1) / dist * kSqueeze, ny = (x2 - x1) / dist * kSqueeze;
         int blockedRun = 0;
         for (int i = 1; i < steps; ++i) {
             const float t = static_cast<float>(i) / static_cast<float>(steps);
             const float px = x1 + (x2 - x1) * t;
             const float py = y1 + (y2 - y1) * t;
-            if (!IsWalkableF(px, py)) {
+            if (!IsWalkableF(px, py) || (!IsWalkableF(px + nx, py + ny) && !IsWalkableF(px - nx, py - ny))) {
                 ++blockedRun;
                 if (blockedRun >= 8) return false; // >= ~16 grid units of solid wall/cliff
             } else {
@@ -499,6 +503,7 @@ public:
         m_animatedCache.clear();
         m_seenTargets.clear();
         m_placedBombs.clear();
+        m_avoid.clear();
         ManualOverrides.clear();
         m_lastPlan = {};
         m_dirty = true;
@@ -506,6 +511,8 @@ public:
 
     uint64_t CurrentAreaCounter() const { return m_areaCounter; }
     void InvalidateRoute() { m_dirty = true; }
+    // Recalc button: drop barrels the game no longer shows, forget skipped spots, replan.
+    void ResetBarrels() { m_forgetUnseen = true; m_dirty = true; }
     bool NeedsUpdate() const { return m_dirty; }
     uint64_t PlanVersion() const { return m_planVersion; }
 
@@ -791,17 +798,29 @@ public:
                 m_placedBombs[id] = pb;
         }
 
+        // Recalc: trust only what the game shows right now.
+        if (m_forgetUnseen) {
+            for (auto it = m_placedBombs.begin(); it != m_placedBombs.end(); ) {
+                it = frameBombs.contains(it->first) ? std::next(it) : m_placedBombs.erase(it);
+            }
+            m_avoid.clear();
+            m_forgetUnseen = false;
+        }
+
         // Prune undone bombs. Far charges drop out of the entity list too, so a
         // missing one only counts as undone when it is close to the player and
-        // the charge placed before it is still there (or was undone as well).
+        // the charge placed before it is still there. Charges are removed last
+        // first, so once one is gone every later one that is missing is gone too,
+        // however far away (otherwise a reset leaves ghost barrels behind).
         if (snap.Player.IsValid) {
-            bool previousMissing = false;
+            bool undone = false, previousMissing = false;
             for (auto it = m_placedBombs.begin(); it != m_placedBombs.end(); ) {
                 const bool missing = !frameBombs.contains(it->first);
-                if (missing && !previousMissing &&
-                    Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY,
-                           it->second.gridX, it->second.gridY) <= kUndoRadius) {
+                if (missing && (undone || (!previousMissing &&
+                        Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY,
+                               it->second.gridX, it->second.gridY) <= kUndoRadius))) {
                     it = m_placedBombs.erase(it);
+                    undone = true;
                 } else {
                     previousMissing = missing;
                     ++it;
@@ -933,6 +952,8 @@ private:
     // Grid units. A missing charge farther than this may just be unloaded.
     static constexpr float kUndoRadius = 150.0f;
     static constexpr float kSwitchRadius = 60.0f;
+    // Candidate spots this close to a skipped guide spot are not proposed again.
+    static constexpr float kAvoidRadius = 18.0f;
     // How far off the guide a charge may land, as a share of the blast radius.
     static constexpr float kFollowTolerance = 0.5f;
 
@@ -955,6 +976,8 @@ private:
     std::unordered_map<uint32_t, std::string> m_animatedCache;
     std::map<uint32_t, PlacedBomb>            m_placedBombs;  // id order = placement order
     PlacedBomb                                m_activeDet{};
+    std::vector<std::pair<float, float>>      m_avoid;        // guide spots the player skipped
+    bool                                      m_forgetUnseen = false;
     std::vector<RouteNode>                    m_guide;        // last computed route
     std::vector<PlacedBomb>                   m_guideBase;    // charges it started from
     bool                                      m_hasIndicator  = false;
@@ -988,7 +1011,7 @@ private:
     // True when the placed (or undone) charges still match the last computed
     // route. The plan then just advances along it instead of being rebuilt.
     bool FollowGuide(const std::vector<PlacedBomb>& bombs, const WalkGridView& walkGrid) {
-        if (m_guide.empty() || (bombs.empty() && m_lastPlan.placedBombs.empty())) return false;
+        if (m_guide.empty() || bombs.empty()) return false;
         const size_t base = m_guideBase.size();
         if (bombs.size() < base || bombs.size() > base + m_guide.size()) return false;
         const float maxStep = m_lastPlan.effective.maxStep;
@@ -997,7 +1020,18 @@ private:
             const bool old = i < base;
             const float x = old ? m_guideBase[i].gridX : m_guide[i - base].gridX;
             const float y = old ? m_guideBase[i].gridY : m_guide[i - base].gridY;
-            if (Dist2D(bombs[i].gridX, bombs[i].gridY, x, y) > (old ? 6.0f : tolerance)) return false;
+            if (Dist2D(bombs[i].gridX, bombs[i].gridY, x, y) > (old ? 6.0f : tolerance)) {
+                // A new charge landed elsewhere than the guide asked: that spot was
+                // probably not usable, so later plans route around it.
+                if (!old && i + 1 == bombs.size() && bombs.size() > m_lastPlan.placedBombs.size()) {
+                    const bool known = std::any_of(m_avoid.begin(), m_avoid.end(), [&](const auto& a) {
+                        return Dist2D(a.first, a.second, x, y) < 6.0f;
+                    });
+                    if (!known) m_avoid.push_back({ x, y });
+                    if (m_avoid.size() > 16) m_avoid.erase(m_avoid.begin());
+                }
+                return false;
+            }
         }
 
         const size_t done = bombs.size() - base;
@@ -1112,6 +1146,7 @@ private:
         res.hasDetonator  = m_detonatorFound;
         res.hasBoss       = m_bossFound;
         res.placedBombs   = liveBombs;
+        res.avoid         = m_avoid;
         res.canPlan = canPlan;
         res.stacking = s.ActivePreset == RoutePreset::RuneStacking;
         res.hasExpedition = !m_finished && (m_detonatorFound || !rawRuneshapes.empty());
@@ -1378,6 +1413,11 @@ private:
         // 2) Pair midpoints within 2*blastR
         // 3) Triple centroids within 2*blastR
         // 4) 8-way offset ring around high-value objects (0.65 * blastR) to catch off-center clusters
+        auto avoided = [&](float x, float y) {
+            return std::any_of(res.avoid.begin(), res.avoid.end(), [&](const auto& a) {
+                return Dist2D(x, y, a.first, a.second) <= kAvoidRadius;
+            });
+        };
         std::vector<Candidate> candidates;
         const size_t nObj = objs.size();
         candidates.reserve(nObj * 6);
@@ -1463,7 +1503,7 @@ private:
                     break;
                 }
             }
-            if (tooCloseToPillar || !clearOfPillars(c.x, c.y)) continue;
+            if (tooCloseToPillar || !clearOfPillars(c.x, c.y) || avoided(c.x, c.y)) continue;
             bool dup = false;
             for (const auto& u : uniqueCands) {
                 if (Dist2D(c.x, c.y, u.x, u.y) < 4.0f) {
@@ -1533,7 +1573,7 @@ private:
                     float nx = sx + std::cos(ang) * stepLen;
                     float ny = sy + std::sin(ang) * stepLen;
                     if (!walkGrid.SnapWalkable(nx, ny, 8)) continue;
-                    if (Dist2D(sx, sy, nx, ny) > maxLen || !clearOfPillars(nx, ny)) continue;
+                    if (Dist2D(sx, sy, nx, ny) > maxLen || !clearOfPillars(nx, ny) || avoided(nx, ny)) continue;
                     if (!walkGrid.HasClearPath(sx, sy, nx, ny)) continue;
                     outX = nx;
                     outY = ny;
@@ -1823,6 +1863,108 @@ private:
             rawSteps.pop_back();
         }
         if (rawSteps.empty()) return;
+
+        // Phase 2b: spend leftover charges on detours inside the chain. Phase 2
+        // only extends from the last step, so loot beside the earlier steps was
+        // never reached when the chain needed fewer charges than allowed.
+        if (!onlyStations && static_cast<int>(rawSteps.size()) < remainingCharges) {
+            constexpr int kMaxInsert = 3;  // charges added by one detour
+            constexpr int kBranch = 6;     // best spots tried per level
+            struct Spot { float x = 0.0f, y = 0.0f, z = 0.0f, gain = 0.0f; };
+            struct Detour {
+                float gain = 0.0f;
+                size_t at = 0;
+                std::vector<Spot> path;
+            };
+
+            while (static_cast<int>(rawSteps.size()) < remainingCharges && !stop.stop_requested()) {
+                auto cov = placedCoverage;
+                for (const auto& st : rawSteps) {
+                    for (size_t k = 0; k < nObj; ++k) {
+                        if (!cov[k] && Dist2D(st.x, st.y, objs[k].x, objs[k].y) <= blastR) cov[k] = true;
+                    }
+                }
+                auto gainAt = [&](float x, float y) {
+                    float g = 0.0f;
+                    for (size_t k = 0; k < nObj; ++k) {
+                        if (!cov[k] && Dist2D(x, y, objs[k].x, objs[k].y) <= blastR) g += objs[k].weight;
+                    }
+                    return g;
+                };
+                const int maxInsert = (std::min)(kMaxInsert, remainingCharges - static_cast<int>(rawSteps.size()));
+                Detour best;
+
+                for (size_t at = 0; at < rawSteps.size(); ++at) {
+                    // New steps go between the previous step and rawSteps[at],
+                    // which must stay within one step of the last inserted one.
+                    const float nx = rawSteps[at].x, ny = rawSteps[at].y;
+                    std::vector<Spot> path;
+                    auto dfs = [&](auto& self, float x, float y, float gain) -> void {
+                        if (stop.stop_requested()) return;
+                        const int depth = static_cast<int>(path.size());
+                        const float nextReach = maxStep * static_cast<float>(maxInsert - depth);
+                        std::vector<Spot> options;
+                        auto consider = [&](float cx, float cy, float cz) {
+                            const float d = Dist2D(x, y, cx, cy);
+                            if (d < 4.0f || d > maxStep || Dist2D(cx, cy, nx, ny) > nextReach) return;
+                            const float g = gainAt(cx, cy);
+                            if (g > 0.0f) options.push_back({ cx, cy, cz, g });
+                        };
+                        for (const auto& c : candidates) consider(c.x, c.y, c.z);
+                        // Candidates sit on the loot itself, which is often just out of
+                        // reach of both neighbours: also try the spot nearest to the
+                        // middle of the gap that still covers each remaining object.
+                        const float mx = 0.5f * (x + nx), my = 0.5f * (y + ny);
+                        for (size_t k = 0; k < nObj; ++k) {
+                            if (cov[k]) continue;
+                            const float dm = Dist2D(objs[k].x, objs[k].y, mx, my);
+                            if (dm > maxStep + blastR) continue;
+                            const float pull = dm > blastR * 0.95f ? blastR * 0.95f / dm : 1.0f;
+                            float cx = objs[k].x + (mx - objs[k].x) * (1.0f - pull);
+                            float cy = objs[k].y + (my - objs[k].y) * (1.0f - pull);
+                            if (!walkGrid.SnapWalkable(cx, cy, 8) || !clearOfPillars(cx, cy) || avoided(cx, cy)) continue;
+                            consider(cx, cy, objs[k].z);
+                        }
+                        std::sort(options.begin(), options.end(),
+                                  [](const auto& a, const auto& b) { return a.gain > b.gain; });
+
+                        int tried = 0;
+                        for (const auto& c : options) {
+                            if (tried >= kBranch) break;
+                            if (!walkGrid.HasClearPath(x, y, c.x, c.y)) continue;
+                            ++tried;
+
+                            path.push_back(c);
+                            std::vector<size_t> fresh;
+                            for (size_t k = 0; k < nObj; ++k) {
+                                if (!cov[k] && Dist2D(c.x, c.y, objs[k].x, objs[k].y) <= blastR) {
+                                    cov[k] = true;
+                                    fresh.push_back(k);
+                                }
+                            }
+                            const float total = gain + c.gain;
+                            const float dn = Dist2D(c.x, c.y, nx, ny);
+                            if (dn >= 4.0f && dn <= maxStep && walkGrid.HasClearPath(c.x, c.y, nx, ny) &&
+                                (total > best.gain + 0.01f ||
+                                 (std::fabs(total - best.gain) <= 0.01f && path.size() < best.path.size()))) {
+                                best = { total, at, path };
+                            }
+                            if (depth + 1 < maxInsert) self(self, c.x, c.y, total);
+                            for (size_t k : fresh) cov[k] = false;
+                            path.pop_back();
+                        }
+                    };
+                    const float sx = at == 0 ? chainStartX : rawSteps[at - 1].x;
+                    const float sy = at == 0 ? chainStartY : rawSteps[at - 1].y;
+                    dfs(dfs, sx, sy, 0.0f);
+                }
+
+                if (best.path.empty()) break;
+                std::vector<RawStep> added;
+                for (const auto& sp : best.path) added.push_back({ sp.x, sp.y, sp.z, "Loot" });
+                rawSteps.insert(rawSteps.begin() + static_cast<ptrdiff_t>(best.at), added.begin(), added.end());
+            }
+        }
 
         // Phase 3: Forward-shift optimization!
         // Instead of placing a circle dead-center on a target, shift each circle as far toward

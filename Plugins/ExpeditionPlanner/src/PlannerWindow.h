@@ -341,7 +341,7 @@ struct Panel {
             ImGui::EndPopup();
         }
         ImGui::SetCursorPos({width-37*u,y});
-        if (IconButton("##recalc", Icon::Recalc, I18n::Tr("btn_recalc"), 30.f)) analyzer.InvalidateRoute();
+        if (IconButton("##recalc", Icon::Recalc, I18n::Tr("btn_recalc"), 30.f)) analyzer.ResetBarrels();
     }
 
     void Menu() {
